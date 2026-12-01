@@ -46,6 +46,10 @@ internal abstract class SkiaAccessibilityBase : IUnoAccessibility, IAutomationPe
 	private readonly NotificationAnnouncementChannel _politeNotificationChannel = new();
 	private readonly NotificationAnnouncementChannel _assertiveNotificationChannel = new();
 
+	private HashSet<UIElement>? _pendingAutomaticPropertyOwners;
+	private HashSet<UIElement>? _spareAutomaticPropertyOwners;
+	private bool _isAutomaticPropertyCheckScheduled;
+
 	private sealed class NotificationAnnouncementChannel
 	{
 		internal Queue<PendingNotificationAnnouncement> Pending { get; } = new();
@@ -326,8 +330,22 @@ internal abstract class SkiaAccessibilityBase : IUnoAccessibility, IAutomationPe
 			return;
 		}
 
-		ReemitDescendantPositions(scrollSource);
+		OnScrollSourceViewChanged(scrollSource);
 	}
+
+	/// <summary>
+	/// Called when a subscribed ScrollViewer / ScrollPresenter changed its view. Platforms that position
+	/// nodes in screen coordinates re-emit every descendant; platforms that nest nodes in a native
+	/// scroller can narrow it to the nodes that actually moved.
+	/// </summary>
+	protected virtual void OnScrollSourceViewChanged(UIElement scrollSource)
+		=> ReemitDescendantPositions(scrollSource);
+
+	/// <summary>
+	/// Whether <see cref="OnSizeOrOffsetChanged"/> is being called by the scroll re-emit walk, which visits every
+	/// descendant of the scrolled element, rather than by an actual offset or size change.
+	/// </summary>
+	protected bool IsReemittingDescendantPositions { get; private set; }
 
 	// Called on the UI thread from the scroll notification path only; the shared stack is
 	// reused to avoid per-scroll allocations and is not safe for re-entrant use.
@@ -339,18 +357,26 @@ internal abstract class SkiaAccessibilityBase : IUnoAccessibility, IAutomationPe
 			_reemitStack.Push(child);
 		}
 
-		while (_reemitStack.Count > 0)
+		IsReemittingDescendantPositions = true;
+		try
 		{
-			var child = _reemitStack.Pop();
-			if (child.Visual is ContainerVisual childVisual)
+			while (_reemitStack.Count > 0)
 			{
-				OnSizeOrOffsetChanged(childVisual);
-			}
+				var child = _reemitStack.Pop();
+				if (child.Visual is ContainerVisual childVisual)
+				{
+					OnSizeOrOffsetChanged(childVisual);
+				}
 
-			foreach (var descendant in child.GetChildren())
-			{
-				_reemitStack.Push(descendant);
+				foreach (var descendant in child.GetChildren())
+				{
+					_reemitStack.Push(descendant);
+				}
 			}
+		}
+		finally
+		{
+			IsReemittingDescendantPositions = false;
 		}
 	}
 
@@ -368,9 +394,62 @@ internal abstract class SkiaAccessibilityBase : IUnoAccessibility, IAutomationPe
 		// Use CachedAutomationPeer to avoid creating peers eagerly on every layout pass,
 		// which would prevent elements from being garbage collected.
 		if (visual is ContainerVisual containerVisual
-			&& containerVisual.Owner?.Target is UIElement owner)
+			&& containerVisual.Owner?.Target is UIElement owner
+			&& owner.CachedAutomationPeer is not null)
 		{
-			owner.CachedAutomationPeer?.RaiseAutomaticPropertyChanges(firePropertyChangedEvents: true);
+			QueueAutomaticPropertyChanges(owner);
+		}
+	}
+
+	// A visual's Offset, ArrangeOffset, Size and IsVisible each report a change, often several times in one layout
+	// pass, so the moved owners are collected and checked once after layout, as WinUI checks the invalidated
+	// elements at the end of CLayoutManager::UpdateLayout.
+	private void QueueAutomaticPropertyChanges(UIElement owner)
+	{
+		(_pendingAutomaticPropertyOwners ??= new HashSet<UIElement>(ReferenceEqualityComparer.Instance)).Add(owner);
+		if (!_isAutomaticPropertyCheckScheduled)
+		{
+			_isAutomaticPropertyCheckScheduled = owner.DispatcherQueue.TryEnqueue(
+				Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+				CheckAutomaticPropertyChanges);
+			if (!_isAutomaticPropertyCheckScheduled)
+			{
+				// The dispatcher is shutting down: nothing will run the check, so don't hold on to the elements.
+				_pendingAutomaticPropertyOwners.Clear();
+			}
+		}
+	}
+
+	// MUX Reference LayoutManager.cpp, CLayoutManager::UpdateLayout / CheckUiaPropertyChanges:
+	// UIAutomation needs to fire update events for each element. Don't do it if nobody is listening.
+	private void CheckAutomaticPropertyChanges()
+	{
+		_isAutomaticPropertyCheckScheduled = false;
+		var owners = _pendingAutomaticPropertyOwners;
+		if (owners is null || owners.Count == 0)
+		{
+			return;
+		}
+
+		_pendingAutomaticPropertyOwners = _spareAutomaticPropertyOwners;
+		_spareAutomaticPropertyOwners = null;
+
+		try
+		{
+			if (_isDisposed || !ListenerExistsHelper(AutomationEvents.PropertyChanged))
+			{
+				return;
+			}
+
+			foreach (var owner in owners)
+			{
+				owner.CachedAutomationPeer?.RaiseAutomaticPropertyChanges(firePropertyChangedEvents: true);
+			}
+		}
+		finally
+		{
+			owners.Clear();
+			_spareAutomaticPropertyOwners = owners;
 		}
 	}
 
@@ -531,6 +610,31 @@ internal abstract class SkiaAccessibilityBase : IUnoAccessibility, IAutomationPe
 		}
 
 		OnAccessibilityViewChanged(element, oldValue, newValue);
+	}
+
+	public void NotifyOwnerPropertyChanged(
+		UIElement element,
+		AutomationProperty automationProperty,
+		object oldValue,
+		object newValue)
+	{
+		if (_isDisposed || !IsAccessibilityEnabled)
+		{
+			return;
+		}
+
+		OnOwnerPropertyChanged(element, automationProperty, oldValue, newValue);
+	}
+
+	/// <summary>
+	/// An attached automation property changed on an element without an automation peer.
+	/// </summary>
+	protected virtual void OnOwnerPropertyChanged(
+		UIElement element,
+		AutomationProperty automationProperty,
+		object oldValue,
+		object newValue)
+	{
 	}
 
 	public virtual void NotifyAutomationEvent(AutomationPeer peer, AutomationEvents eventId)

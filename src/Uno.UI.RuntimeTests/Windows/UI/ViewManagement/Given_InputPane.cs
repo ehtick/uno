@@ -217,7 +217,7 @@ public class Given_InputPane
 			await WaitForAboveOcclusion(first, occludedTop);
 			Assert.IsTrue(GetBottom(second) > occludedTop, "Test setup: the second TextBox must still be behind the keyboard.");
 
-			Assert.IsTrue(second.Focus(FocusState.Programmatic), "Second TextBox failed to take focus.");
+			await MoveFocusKeepingOcclusion(second, inputPane, occludedTop);
 
 			await WaitForAboveOcclusion(second, occludedTop);
 		}
@@ -309,8 +309,7 @@ public class Given_InputPane
 
 			var textBox = (TextBox)autoSuggestBox.GetTemplateChild("TextBox");
 			textBox.PreventKeyboardDisplayOnProgrammaticFocus = true;
-			Assert.IsTrue(textBox.Focus(FocusState.Programmatic), "AutoSuggestBox failed to take focus.");
-			await WindowHelper.WaitForIdle();
+			await MoveFocusKeepingOcclusion(textBox, inputPane, occludedTop);
 			Assert.IsTrue(GetTop(textBox) > 0 && GetBottom(textBox) < occludedTop, "Test setup: the AutoSuggestBox must be visible above the keyboard.");
 
 			// Setting the items once the template is applied refreshes and places the list, as typing would.
@@ -374,6 +373,59 @@ public class Given_InputPane
 				() => System.Math.Abs(GetTop(textBox) - textBoxTopBefore) < 0.5,
 				message: $"The TextBox did not return to its position once the keyboard hid (top {GetTop(textBox)}, was {textBoxTopBefore}).");
 			Assert.AreEqual(appPadding, scrollViewer.Padding, "The app-set ScrollViewer.Padding must be left untouched.");
+		}
+		finally
+		{
+			await ClearOcclusion(inputPane);
+		}
+	}
+
+	// The keyboard hides while the window has no content, e.g. while an app swaps its root page: the root must still be restored.
+	[TestMethod]
+	[RunsOnUIThread]
+	[RequiresFullWindow]
+	[PlatformCondition(ConditionMode.Include, RuntimeTestPlatforms.Skia)]
+	[GitHubWorkItem("https://github.com/unoplatform/uno/issues/26579")]
+	public async Task When_OccludedRect_Cleared_Without_Window_Content_Then_Next_Content_Not_Moved()
+	{
+		var textBox = new TextBox { Height = 40, PreventKeyboardDisplayOnProgrammaticFocus = true, PlaceholderText = "bottom" };
+		var scrollViewer = new ScrollViewer
+		{
+			Content = new StackPanel
+			{
+				Children =
+				{
+					new Border { Height = 2000 },
+					textBox,
+				},
+			},
+		};
+
+		var inputPane = InputPane.GetForCurrentView();
+		try
+		{
+			await UITestHelper.Load(scrollViewer);
+
+			scrollViewer.ChangeView(null, scrollViewer.ScrollableHeight, null, disableAnimation: true);
+			await WindowHelper.WaitForIdle();
+			Assert.IsTrue(textBox.Focus(FocusState.Programmatic), "TextBox failed to take focus.");
+			await WindowHelper.WaitForIdle();
+
+			var occludedTop = OccludeBelow(inputPane, WindowHeight / 2);
+			await WaitForAboveOcclusion(textBox, occludedTop);
+
+			WindowHelper.WindowContent = null;
+			inputPane.OccludedRect = new Rect(0, 0, 0, 0);
+			await WindowHelper.WaitForIdle();
+
+			// Bringing an element near the bottom into view must not move the root: the keyboard is gone.
+			var bottomButton = new Button { Content = "bottom", VerticalAlignment = VerticalAlignment.Bottom };
+			var page = new Grid { Children = { bottomButton } };
+			await UITestHelper.Load(page);
+			bottomButton.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+			await WindowHelper.WaitForIdle();
+
+			Assert.AreEqual(0, GetTop(page), 0.5, "The content was left moved for a keyboard that is no longer shown.");
 		}
 		finally
 		{
@@ -953,6 +1005,17 @@ public class Given_InputPane
 		{
 			WindowHelper.WindowContent = null;
 		}
+	}
+
+	// On iOS, moving the first responder swaps the suppressed field's empty input view, and UIKit reports that
+	// over the simulated occlusion. Setting the same rect again does nothing where the occlusion survived.
+	private static async Task MoveFocusKeepingOcclusion(Control field, InputPane inputPane, double occludedTop)
+	{
+		Assert.IsTrue(field.Focus(FocusState.Programmatic), $"{field} failed to take focus.");
+		await WindowHelper.WaitForIdle();
+
+		OccludeBelow(inputPane, occludedTop);
+		await WindowHelper.WaitForIdle();
 	}
 
 	// The element must end fully visible above the keyboard, without being moved further than the

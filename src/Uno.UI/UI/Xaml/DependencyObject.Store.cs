@@ -243,6 +243,14 @@ namespace Microsoft.UI.Xaml
 			_originalObjectType = effectiveOwner.GetType();
 			_dataContextProperty = effectiveOwner is FrameworkElement ? FrameworkElement.DataContextProperty : null;
 
+			// FrameworkTemplate and Style have no DataContext in WinUI and are usually shared (resources), so they
+			// must never cache an inherited DataContext, whichever path (bindable child, collection item, parent
+			// propagation) delivers it: the shared instance would keep that DataContext alive.
+			if (IsDataContextIsolatedValue(effectiveOwner))
+			{
+				_inheritanceContextEnabled = false;
+			}
+
 			__InitializeBinder();
 
 			if (_trace.IsEnabled)
@@ -644,6 +652,11 @@ namespace Microsoft.UI.Xaml
 
 				SetValueInternal(value, precedence, propertyDetails);
 
+				if (value == DependencyProperty.UnsetValue)
+				{
+					ReapplyKeptCoercion(actualInstanceAlias, propertyDetails);
+				}
+
 				if (!isPersistentResourceBinding && !_isSettingPersistentResourceBinding)
 				{
 					// If a non-theme value is being set, clear any theme binding so it's not overwritten if the theme changes.
@@ -881,6 +894,25 @@ namespace Microsoft.UI.Xaml
 			}
 		}
 
+		/// <summary>
+		/// Clearing a layer drops the coercion (see <see cref="ApplyCoercion"/>). A property marked
+		/// <see cref="FrameworkPropertyMetadataOptions.KeepCoercedWhenEquals"/> (e.g. IsEnabled suppressed by a
+		/// command's CanExecute) is coerced again against the base value that remains.
+		/// </summary>
+		private void ReapplyKeptCoercion(DependencyObject actualInstanceAlias, DependencyPropertyDetails propertyDetails)
+		{
+			var property = propertyDetails.Property;
+			if (property.Metadata.CoerceValueCallback is null
+				|| property.Metadata is not FrameworkPropertyMetadata { Options: var options }
+				|| (options & FrameworkPropertyMetadataOptions.KeepCoercedWhenEquals) == 0)
+			{
+				return;
+			}
+
+			var (baseValue, basePrecedence) = GetBaseValue(property);
+			ApplyCoercion(actualInstanceAlias, propertyDetails, GetValue(propertyDetails), baseValue, basePrecedence);
+		}
+
 		internal void CoerceValue(DependencyProperty property)
 		{
 			// Trigger the coercion mechanism of SetValue, by re-applying the base value (non-coerced value).
@@ -1034,7 +1066,7 @@ namespace Microsoft.UI.Xaml
 				WeakReferenceReturnDisposable releaseWeakDelegate,
 				IDisposable callbackManagerCookie,
 				ManagedWeakReference doStoreRef)
-				: base(callback.Target, doStoreRef.CloneWeakReference())
+				: base(callback.Target, doStoreRef.Target)
 			{
 				_callback = callback;
 				_releaseWeakDelegate = releaseWeakDelegate;
@@ -1101,7 +1133,7 @@ namespace Microsoft.UI.Xaml
 				WeakReferenceReturnDisposable weakCallbackRelease,
 				ManagedWeakReference instanceRef,
 				ExplicitPropertyChangedCallback callback)
-				: base(callback.Target, instanceRef.CloneWeakReference())
+				: base(callback.Target, instanceRef.Target)
 			{
 				_weakCallback = weakCallback;
 				_weakCallbackRelease = weakCallbackRelease;
@@ -1212,7 +1244,7 @@ namespace Microsoft.UI.Xaml
 				var instanceRef = SelfWeakReference;
 
 				return new RegisterParentChangedCallbackConditionalDisposable(
-					instanceRef.CloneWeakReference(),
+					this,
 					instanceRef,
 					weakCallbackRef,
 					weakCallback,
@@ -1235,7 +1267,7 @@ namespace Microsoft.UI.Xaml
 			private ParentChangedCallback _callback;
 
 			public RegisterParentChangedCallbackConditionalDisposable(
-				WeakReference conditionSource,
+				object conditionSource,
 				ManagedWeakReference doStoreRef,
 				ManagedWeakReference weakCallbackRef,
 				ParentChangedCallback weakCallback,
@@ -1372,7 +1404,9 @@ namespace Microsoft.UI.Xaml
 			// FrameworkElement's value and it cascades to its bindable children — without storing a DataContext on it.
 			if (_dataContextProperty is null && parentProperty.UniqueId == _parentDataContextProperty.UniqueId)
 			{
-				ApplyDataContext(newValue == DependencyProperty.UnsetValue ? null : newValue);
+				// Same inheritance-context gate as SetInheritedDataContext: a store that opted out (FrameworkTemplate,
+				// Style, a value shared by several owners) must not cache the parent's DataContext either.
+				ApplyDataContext(!_inheritanceContextEnabled || newValue == DependencyProperty.UnsetValue ? null : newValue);
 				return;
 			}
 
@@ -1393,9 +1427,16 @@ namespace Microsoft.UI.Xaml
 			}
 			else
 			{
-				// Always update the inherited properties with the new value, the instance
-				// may change if a far ancestor changed.
-				(_inheritedForwardedProperties ??= new Dictionary<DependencyProperty, ManagedWeakReference>(DependencyPropertyComparer.Default))[parentProperty] = sourceInstance;
+				if (newValue == DependencyProperty.UnsetValue)
+				{
+					_inheritedForwardedProperties?.Remove(parentProperty);
+				}
+				else
+				{
+					// Always update the inherited properties with the new value, the instance
+					// may change if a far ancestor changed.
+					(_inheritedForwardedProperties ??= new Dictionary<DependencyProperty, ManagedWeakReference>(DependencyPropertyComparer.Default))[parentProperty] = sourceInstance;
+				}
 
 				// If not, propagate the DP down to the child listeners, if any.
 				var localChildrenStores = _childrenStores;
@@ -1498,8 +1539,6 @@ namespace Microsoft.UI.Xaml
 			{
 				_unregisteringInheritedProperties = true;
 
-				_inheritedForwardedProperties?.Clear();
-
 				if (_updatedProperties is not null)
 				{
 					foreach (var dp in _updatedProperties)
@@ -1512,11 +1551,47 @@ namespace Microsoft.UI.Xaml
 				{
 					SetValue(dataContextProperty, DependencyProperty.UnsetValue, DependencyPropertyValuePrecedences.Inheritance);
 				}
+
+				ResetForwardedInheritedProperties();
 			}
 			finally
 			{
 				_unregisteringInheritedProperties = false;
 			}
+		}
+
+		/// <summary>
+		/// Clears the values this store forwarded to its children for properties it doesn't define (e.g. a Grid
+		/// forwarding IsEnabled), as their source is no longer an ancestor once this store is detached.
+		/// </summary>
+		private void ResetForwardedInheritedProperties()
+		{
+			var forwardedProperties = _inheritedForwardedProperties;
+			if (forwardedProperties is not { Count: > 0 })
+			{
+				return;
+			}
+
+			// Detached while iterating, as the child callbacks may re-enter this store.
+			_inheritedForwardedProperties = null;
+
+			var actualInstanceAlias = ActualInstance;
+			var localChildrenStores = _childrenStores;
+			for (var storeIndex = 0; storeIndex < localChildrenStores.Count; storeIndex++)
+			{
+				var child = localChildrenStores[storeIndex];
+				foreach (var forwarded in forwardedProperties)
+				{
+					// Inheritable attached properties set on this store are sourced from itself: they are not stale.
+					if (!ReferenceEquals(forwarded.Value.Target, actualInstanceAlias))
+					{
+						child.OnParentPropertyChangedCallback(forwarded.Value, forwarded.Key, DependencyProperty.UnsetValue);
+					}
+				}
+			}
+
+			forwardedProperties.Clear();
+			_inheritedForwardedProperties ??= forwardedProperties;
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1743,6 +1818,13 @@ namespace Microsoft.UI.Xaml
 			if (childStore != null)
 			{
 				Propagate(childStore);
+
+				// A non-FE store keeps its DataContext outside the property table: a child joining after it arrived
+				// (e.g. the second Setter of a lazily-built VisualState) gets the cached one.
+				if (_dataContextProperty is null && _properties?.InheritedDataContext is { } inheritedDataContext)
+				{
+					CallChildCallback(childStore, instanceRef, FrameworkElement.DataContextProperty, inheritedDataContext);
+				}
 			}
 			else
 			{
@@ -2244,9 +2326,10 @@ namespace Microsoft.UI.Xaml
 					// Coercion/Animation values ARE stored in ModifiedValue; GetEffectiveValue works.
 					SetValueViaMethodCall(propertyDetails.Property, propertyDetails.GetEffectiveValue());
 				}
-				else if (value != DependencyProperty.UnsetValue)
+				else if (value != DependencyProperty.UnsetValue && precedence == highestPrecedence)
 				{
 					// Base value: pass incoming value directly, avoiding store-then-read-back.
+					// A write below the current precedence (a Style value under a Local one) leaves the backing field alone.
 					SetValueViaMethodCall(propertyDetails.Property, value);
 				}
 				// else: ClearValue (UnsetValue) where ReevaluateBaseValue already called
